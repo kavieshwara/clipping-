@@ -41,7 +41,7 @@ def transcribe_audio(video_path):
     return transcript
 
 
-def generate_srt_from_video(video_path, output_path, max_chars=20, max_duration=2.0):
+def generate_srt_from_video(video_path, output_path, max_chars=16, max_duration=1.4):
     """
     Transcribe a video and generate SRT directly.
     Used for dubbed videos that don't have a pre-existing transcript.
@@ -59,7 +59,7 @@ def generate_srt_from_video(video_path, output_path, max_chars=20, max_duration=
     return generate_srt(transcript, 0, duration, output_path, max_chars, max_duration)
 
 
-def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=20, max_duration=2.0):
+def generate_srt(transcript, clip_start, clip_end, output_path, max_chars=16, max_duration=1.4):
     """
     Generates an SRT file from the transcript for a specific time range.
     Groups words into short lines suitable for vertical video.
@@ -145,10 +145,10 @@ def hex_to_ass_color(hex_color, opacity=1.0):
     return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}"
 
 
-def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
-                   font_name="Verdana", font_color="#FFFFFF",
-                   border_color="#000000", border_width=2,
-                   bg_color="#000000", bg_opacity=0.0):
+def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=34,
+                   font_name="Arial", font_color="#FFFFFF",
+                   border_color="#000000", border_width=4,
+                   bg_color="#000000", bg_opacity=0.0, margin_v=42):
     """
     Burns subtitles into the video using FFmpeg.
     Supports two modes:
@@ -167,7 +167,7 @@ def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
 
     # Font size scaling for ASS virtual resolution (PlayResY=288 default)
     # For vertical 1080x1920 video, we need larger text for readability
-    final_fontsize = int(fontsize * 0.85)
+    final_fontsize = int(fontsize)
     if final_fontsize < 10:
         final_fontsize = 10
 
@@ -199,8 +199,10 @@ def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
         f"BackColour={back_colour},"
         f"BorderStyle={border_style},"
         f"Outline={outline_width},"
-        f"Shadow=0,"
-        f"MarginV=25,"
+        f"Shadow=2,"
+        f"MarginV={int(margin_v)},"
+        f"MarginL=18,"
+        f"MarginR=18,"
         f"Bold=1"
     )
 
@@ -221,4 +223,3 @@ def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
         raise Exception(f"FFmpeg failed: {result.stderr.decode()}")
 
     return True
-

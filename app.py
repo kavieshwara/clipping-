@@ -7,6 +7,8 @@ import shutil
 import glob
 import time
 import asyncio
+import sys
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from typing import Dict, Optional, List
 from contextlib import asynccontextmanager
@@ -16,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from s3_uploader import upload_job_artifacts, list_all_clips, upload_actor_to_s3, list_actor_gallery, upload_video_to_gallery, list_video_gallery
+import ops_services as ops
 
 load_dotenv()
 
@@ -24,6 +27,9 @@ UPLOAD_DIR = "uploads"
 OUTPUT_DIR = "output"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+LOCAL_BIN_DIR = os.path.join(os.getcwd(), "bin")
+if os.path.isdir(LOCAL_BIN_DIR):
+    os.environ["PATH"] = LOCAL_BIN_DIR + os.pathsep + os.environ.get("PATH", "")
 
 # Configuration
 # Default to 1 if not set, but user can set higher for powerful servers
@@ -186,6 +192,154 @@ THUMBNAILS_DIR = os.path.join(OUTPUT_DIR, "thumbnails")
 os.makedirs(THUMBNAILS_DIR, exist_ok=True)
 app.mount("/thumbnails", StaticFiles(directory=THUMBNAILS_DIR), name="thumbnails")
 
+STATIC_DIR = "static"
+os.makedirs(STATIC_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+def _ops_state() -> Dict:
+    return ops.load_state()
+
+def _save_ops_state(state: Dict) -> None:
+    ops.save_state(state)
+
+@app.get("/", response_class=HTMLResponse)
+async def ops_dashboard_ui():
+    path = os.path.join(STATIC_DIR, "ops_dashboard.html")
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+@app.get("/clipper", response_class=HTMLResponse)
+async def local_clipper_ui():
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenShorts Local Clipper</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; background: #101114; color: #f4f4f5; }
+    main { max-width: 1040px; margin: 0 auto; padding: 32px 18px 56px; }
+    h1 { font-size: 28px; margin: 0 0 6px; }
+    p { color: #a1a1aa; line-height: 1.5; }
+    form, .panel { background: #18191d; border: 1px solid #2b2d33; border-radius: 8px; padding: 18px; margin-top: 18px; }
+    label { display: block; color: #d4d4d8; font-weight: 650; margin: 14px 0 8px; }
+    input[type="url"], input[type="file"] { width: 100%; box-sizing: border-box; background: #0f1013; color: #fff; border: 1px solid #3f4149; border-radius: 6px; padding: 11px 12px; }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    button { background: #f4f4f5; color: #111; border: 0; border-radius: 6px; padding: 10px 14px; font-weight: 750; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .muted { color: #8f929b; font-size: 14px; }
+    pre { white-space: pre-wrap; max-height: 260px; overflow: auto; background: #0a0b0d; border-radius: 6px; padding: 12px; color: #d9f99d; }
+    .clips { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+    .clip { border: 1px solid #2b2d33; border-radius: 8px; padding: 12px; background: #141519; }
+    video { width: 100%; border-radius: 6px; background: #000; }
+    a { color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>OpenShorts Local Clipper</h1>
+    <p>Paste a YouTube URL or upload a podcast video. The backend will transcribe, select useful moments, render vertical clips, then add modern captions and a subtle music bed.</p>
+
+    <form id="clipForm">
+      <label for="url">YouTube URL</label>
+      <input id="url" type="url" placeholder="https://youtu.be/..." />
+      <p class="muted">URL clipping depends on YouTube download access. If YouTube blocks it, upload the video file instead.</p>
+
+      <label for="file">Or upload video</label>
+      <input id="file" type="file" accept="video/*" />
+
+      <label class="row"><input id="ack" type="checkbox" /> I own this content or have rights to process it.</label>
+      <div class="row">
+        <button id="submitBtn" type="submit">Start clipping</button>
+        <span id="status" class="muted">Idle</span>
+      </div>
+    </form>
+
+    <section class="panel">
+      <h2>Progress</h2>
+      <pre id="logs">No job yet.</pre>
+    </section>
+
+    <section class="panel">
+      <h2>Clips</h2>
+      <div id="clips" class="clips"></div>
+    </section>
+  </main>
+
+  <script>
+    const form = document.getElementById('clipForm');
+    const statusEl = document.getElementById('status');
+    const logsEl = document.getElementById('logs');
+    const clipsEl = document.getElementById('clips');
+    const submitBtn = document.getElementById('submitBtn');
+    let timer = null;
+
+    function renderClips(job) {
+      const clips = job.result && job.result.clips ? job.result.clips : [];
+      clipsEl.innerHTML = clips.map((clip, index) => {
+        const url = clip.video_url || '';
+        const title = clip.video_title_for_youtube_short || clip.title || `Clip ${index + 1}`;
+        return `<article class="clip"><strong>${index + 1}. ${title}</strong><video controls src="${url}"></video><p><a href="${url}" download>Download MP4</a></p></article>`;
+      }).join('');
+    }
+
+    async function poll(jobId) {
+      const res = await fetch(`/api/status/${jobId}`);
+      const job = await res.json();
+      statusEl.textContent = job.status;
+      logsEl.textContent = (job.logs || []).join('\\n');
+      renderClips(job);
+      if (job.status === 'completed' || job.status === 'failed') {
+        clearInterval(timer);
+        submitBtn.disabled = false;
+      }
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const url = document.getElementById('url').value.trim();
+      const file = document.getElementById('file').files[0];
+      const acknowledged = document.getElementById('ack').checked;
+      if (!acknowledged) return alert('Please confirm content rights first.');
+      if (!url && !file) return alert('Paste a URL or choose a video file.');
+
+      submitBtn.disabled = true;
+      clipsEl.innerHTML = '';
+      logsEl.textContent = 'Submitting job...';
+
+      let res;
+      if (file) {
+        const body = new FormData();
+        body.append('file', file);
+        body.append('acknowledged', 'true');
+        res = await fetch('/api/process', { method: 'POST', body });
+      } else {
+        res = await fetch('/api/process', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, acknowledged: true })
+        });
+      }
+
+      if (!res.ok) {
+        submitBtn.disabled = false;
+        logsEl.textContent = await res.text();
+        statusEl.textContent = 'failed to submit';
+        return;
+      }
+
+      const data = await res.json();
+      statusEl.textContent = `queued: ${data.job_id}`;
+      timer = setInterval(() => poll(data.job_id), 2500);
+      poll(data.job_id);
+    });
+  </script>
+</body>
+</html>
+"""
+
 class ProcessRequest(BaseModel):
     url: str
 
@@ -202,6 +356,125 @@ def enqueue_output(out, job_id):
         print(f"Error reading output for job {job_id}: {e}")
     finally:
         out.close()
+
+def _run_ffmpeg(cmd: List[str]) -> None:
+    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", errors="replace"))
+
+def _add_background_music(video_path: str, output_path: str, duration: float) -> None:
+    """
+    Adds a very low-volume synthetic melody bed under dialogue.
+    Kept generated/local so the product does not depend on copyrighted music files.
+    """
+    music_path = os.environ.get("OPENSHORTS_BGM_PATH") or os.path.join("assets", "music", "light_melody.wav")
+    fade_out_start = max(duration - 1.25, 0)
+    if os.path.exists(music_path):
+        music_filter = (
+            f"[1:a]volume=0.075,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.25[music];"
+            "[0:a][music]amix=inputs=2:duration=first:dropout_transition=0[a]"
+        )
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-stream_loop", "-1", "-i", music_path,
+            "-filter_complex", music_filter,
+            "-map", "0:v:0", "-map", "[a]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+            "-shortest", output_path,
+        ]
+        _run_ffmpeg(cmd)
+        return
+
+    music_filter = (
+        f"[1:a]volume=0.012,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.25[m1];"
+        f"[2:a]volume=0.010,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.25[m2];"
+        f"[3:a]volume=0.008,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_start:.2f}:d=1.25[m3];"
+        "[m1][m2][m3]amix=inputs=3:normalize=0[music];"
+        "[0:a][music]amix=inputs=2:duration=first:dropout_transition=0[a]"
+    )
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", video_path,
+        "-f", "lavfi", "-t", f"{duration:.2f}", "-i", "sine=frequency=261.63:sample_rate=44100",
+        "-f", "lavfi", "-t", f"{duration:.2f}", "-i", "sine=frequency=329.63:sample_rate=44100",
+        "-f", "lavfi", "-t", f"{duration:.2f}", "-i", "sine=frequency=392.00:sample_rate=44100",
+        "-filter_complex", music_filter,
+        "-map", "0:v:0", "-map", "[a]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+        "-shortest", output_path,
+    ]
+    _run_ffmpeg(cmd)
+
+def _enhance_clips_for_social(job_id: str, output_dir: str, target_json: str, data: Dict) -> List[Dict]:
+    from subtitles import generate_srt, burn_subtitles
+
+    transcript = data.get("transcript")
+    clips = data.get("shorts", [])
+    if not transcript or not clips:
+        return clips
+
+    base_name = os.path.basename(target_json).replace("_metadata.json", "")
+    enhanced_dir = os.path.join(output_dir, "enhanced")
+    os.makedirs(enhanced_dir, exist_ok=True)
+
+    for i, clip in enumerate(clips):
+        clip_filename = f"{base_name}_clip_{i+1}.mp4"
+        raw_path = os.path.join(output_dir, clip_filename)
+        if not os.path.exists(raw_path):
+            continue
+
+        safe_prefix = f"clip_{i+1}"
+        srt_path = os.path.join(enhanced_dir, f"{safe_prefix}.srt")
+        captioned_path = os.path.join(enhanced_dir, f"{safe_prefix}_captioned.mp4")
+        final_filename = f"{base_name}_clip_{i+1}_social.mp4"
+        final_path = os.path.join(enhanced_dir, final_filename)
+
+        if not os.path.exists(final_path):
+            start = float(clip.get("start", 0))
+            end = float(clip.get("end", start))
+            duration = max(end - start, 1.0)
+
+            created_srt = generate_srt(
+                transcript,
+                start,
+                end,
+                srt_path,
+                max_chars=18,
+                max_duration=1.35,
+            )
+            if created_srt:
+                burn_subtitles(
+                    raw_path,
+                    srt_path,
+                    captioned_path,
+                    alignment="bottom",
+                    fontsize=34,
+                    font_name="Arial",
+                    font_color="#FFE45C",
+                    border_color="#000000",
+                    border_width=4,
+                    bg_color="#000000",
+                    bg_opacity=0.42,
+                    margin_v=42,
+                )
+                _add_background_music(captioned_path, final_path, duration)
+                try:
+                    os.remove(captioned_path)
+                except OSError:
+                    pass
+            else:
+                _add_background_music(raw_path, final_path, duration)
+
+        if os.path.exists(final_path):
+            clip["video_url"] = f"/videos/{job_id}/enhanced/{final_filename}"
+            clip["raw_video_url"] = f"/videos/{job_id}/{clip_filename}"
+            clip["srt_url"] = f"/videos/{job_id}/enhanced/{safe_prefix}.srt"
+
+    with open(target_json, "w") as f:
+        json.dump(data, f, indent=2)
+
+    return clips
 
 async def run_job(job_id, job_data):
     """Executes the subprocess for a specific job."""
@@ -270,13 +543,10 @@ async def run_job(job_id, job_data):
         returncode = process.returncode
         
         if returncode == 0:
-            jobs[job_id]['status'] = 'completed'
+            jobs[job_id]['status'] = 'post_processing'
             jobs[job_id]['logs'].append("Process finished successfully.")
-            
-            # Start S3 upload in background (silent, non-blocking)
-            loop = asyncio.get_event_loop()
-            loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
-            
+            jobs[job_id]['logs'].append("Adding modern captions and light background music...")
+
             # Find result JSON
             json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
             if not json_files:
@@ -293,11 +563,21 @@ async def run_job(job_id, job_data):
                 clips = data.get('shorts', [])
                 cost_analysis = data.get('cost_analysis')
 
-                for i, clip in enumerate(clips):
-                     clip_filename = f"{base_name}_clip_{i+1}.mp4"
-                     clip['video_url'] = f"/videos/{job_id}/{clip_filename}"
-                
+                try:
+                    clips = _enhance_clips_for_social(job_id, output_dir, target_json, data)
+                    jobs[job_id]['logs'].append("Enhanced clips are ready.")
+                except Exception as e:
+                    jobs[job_id]['logs'].append(f"Enhancement failed, using raw clips: {str(e)}")
+                    for i, clip in enumerate(clips):
+                         clip_filename = f"{base_name}_clip_{i+1}.mp4"
+                         clip['video_url'] = f"/videos/{job_id}/{clip_filename}"
+
                 jobs[job_id]['result'] = {'clips': clips, 'cost_analysis': cost_analysis}
+
+                # Start S3 upload in background after final clips exist (silent, non-blocking)
+                loop = asyncio.get_event_loop()
+                loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
+                jobs[job_id]['status'] = 'completed'
             else:
                  jobs[job_id]['status'] = 'failed'
                  jobs[job_id]['logs'].append("No metadata file generated.")
@@ -313,6 +593,110 @@ async def run_job(job_id, job_data):
 async def get_config():
     return {"youtubeUrlEnabled": not DISABLE_YOUTUBE_URL}
 
+@app.get("/api/ops/state")
+async def ops_state():
+    state = _ops_state()
+    return ops.get_state_view(state)
+
+@app.post("/api/ops/content")
+async def ops_create_content(payload: Dict):
+    state = _ops_state()
+    asset = ops.create_content_asset(state, payload, mock_clips=payload.get("mock_clips", True))
+    _save_ops_state(state)
+    return {"asset": asset, "state": ops.get_state_view(state)}
+
+@app.patch("/api/ops/clips/{clip_id}")
+async def ops_update_clip(clip_id: str, payload: Dict):
+    state = _ops_state()
+    try:
+        clip = ops.update_clip(state, clip_id, payload)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    _save_ops_state(state)
+    return {"clip": clip, "state": ops.get_state_view(state)}
+
+@app.post("/api/ops/clips/{clip_id}/variants")
+async def ops_create_variants(clip_id: str, payload: Dict):
+    state = _ops_state()
+    platforms = payload.get("platforms") or ops.PLATFORMS
+    variants = ops.ensure_variants_for_clip(state, clip_id, platforms)
+    ops.log_event(state, "variants.created", {"clip_id": clip_id, "platforms": platforms, "count": len(variants)})
+    _save_ops_state(state)
+    return {"variants": variants, "state": ops.get_state_view(state)}
+
+@app.post("/api/ops/schedule/bulk")
+async def ops_bulk_schedule(payload: Dict):
+    state = _ops_state()
+    try:
+        result = ops.schedule_posts(
+            state,
+            payload.get("variant_ids", []),
+            payload.get("start_date") or datetime.now(timezone.utc).isoformat(),
+            int(payload.get("days", 7)),
+            payload.get("platforms"),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _save_ops_state(state)
+    return {"schedule": result, "state": ops.get_state_view(state)}
+
+@app.post("/api/ops/posts/{post_id}/publish")
+async def ops_publish(post_id: str, payload: Dict = None):
+    state = _ops_state()
+    try:
+        job = ops.publish_post(state, post_id, force_fail=bool((payload or {}).get("force_fail", False)))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    _save_ops_state(state)
+    return {"job": job, "state": ops.get_state_view(state)}
+
+@app.post("/api/ops/posts/{post_id}/retry")
+async def ops_retry(post_id: str):
+    state = _ops_state()
+    try:
+        job = ops.retry_failed_post(state, post_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _save_ops_state(state)
+    return {"job": job, "state": ops.get_state_view(state)}
+
+@app.patch("/api/ops/engagement/{item_id}")
+async def ops_update_engagement(item_id: str, payload: Dict):
+    state = _ops_state()
+    item = ops.find_one(state["engagement_items"], item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Engagement item not found")
+    for key in ["status", "priority", "suggested_reply"]:
+        if key in payload:
+            item[key] = payload[key]
+    ops.log_event(state, "engagement.updated", {"item_id": item_id, "patch": payload})
+    _save_ops_state(state)
+    return {"item": item, "state": ops.get_state_view(state)}
+
+@app.patch("/api/ops/settings")
+async def ops_update_settings(payload: Dict):
+    state = _ops_state()
+    settings = state["settings"]
+    for key in ["brand_voice", "approval_required", "provider_mode"]:
+        if key in payload:
+            settings[key] = payload[key]
+    if "automation_rules" in payload:
+        settings["automation_rules"].update(payload["automation_rules"])
+    if "growth_targets" in payload:
+        settings["growth_targets"].update(payload["growth_targets"])
+    if "connected_accounts" in payload:
+        settings["connected_accounts"].update(payload["connected_accounts"])
+    if "hashtag_groups" in payload:
+        settings["hashtag_groups"].update(payload["hashtag_groups"])
+    ops.log_event(state, "settings.updated", {"keys": list(payload.keys())})
+    _save_ops_state(state)
+    return {"settings": settings, "state": ops.get_state_view(state)}
+
+@app.get("/api/ops/report/weekly")
+async def ops_weekly_report():
+    state = _ops_state()
+    return ops.weekly_report(state)
+
 @app.post("/api/process")
 async def process_endpoint(
     request: Request,
@@ -320,9 +704,9 @@ async def process_endpoint(
     url: Optional[str] = Form(None),
     acknowledged: Optional[str] = Form(None)
 ):
-    api_key = request.headers.get("X-Gemini-Key")
+    api_key = request.headers.get("X-Gemini-Key") or os.environ.get("GEMINI_API_KEY")
     if not api_key:
-        raise HTTPException(status_code=400, detail="Missing X-Gemini-Key header")
+        raise HTTPException(status_code=400, detail="Missing Gemini API key. Set GEMINI_API_KEY in .env or pass X-Gemini-Key.")
 
     ack_flag = str(acknowledged).lower() in ("1", "true", "yes")
 
@@ -361,7 +745,7 @@ async def process_endpoint(
     os.makedirs(job_output_dir, exist_ok=True)
 
     # Prepare Command
-    cmd = ["python", "-u", "main.py"] # -u for unbuffered
+    cmd = [sys.executable, "-u", "main.py"] # -u for unbuffered
     env = os.environ.copy()
     env["GEMINI_API_KEY"] = api_key # Override with key from request
 

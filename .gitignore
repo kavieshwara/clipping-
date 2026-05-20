@@ -18,6 +18,8 @@ uploads/
 downloads/
 videos/
 output/
+data/
+bin/
 
 # OS / IDE
 .DS_Store
@@ -39,4 +41,3 @@ output/
 .claude/
 skills/
 skills-lock.json
-

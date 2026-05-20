@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ContentOps Command Center</title>
+  <link rel="stylesheet" href="/static/ops_dashboard.css" />
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">CO</div>
+        <div>
+          <strong>ContentOps</strong>
+          <span>AI clipping and distribution</span>
+        </div>
+      </div>
+      <nav id="nav"></nav>
+      <div class="sidebar-footer">
+        <span id="connectionBadge">Loading</span>
+        <a href="/clipper">Simple clipper</a>
+        <a href="/docs" target="_blank" rel="noreferrer">API docs</a>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Operations dashboard</p>
+          <h1 id="pageTitle">Overview</h1>
+        </div>
+        <div class="top-actions">
+          <button id="refreshBtn" class="button ghost">Refresh</button>
+          <button id="openIngestBtn" class="button primary">Add content</button>
+        </div>
+      </header>
+      <section id="alerts" class="alerts"></section>
+      <section id="view"></section>
+    </main>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script src="/static/ops_dashboard.js"></script>
+</body>
+</html>
